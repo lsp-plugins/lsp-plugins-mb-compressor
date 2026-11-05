@@ -3,7 +3,7 @@
 *******************************************************************************
 
 === 1.0.39 ===
-
+* Updated build scripts and dependencies.
 
 === 1.0.38 ===
 * Added built-in presets for Mono, Stereo, LeftRight and MidSide plugin variants
