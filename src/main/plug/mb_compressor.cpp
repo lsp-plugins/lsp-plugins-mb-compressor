@@ -332,8 +332,6 @@ namespace lsp
 
                 if (!c->sXOver.init(meta::mb_compressor_metadata::BANDS_MAX, MBC_BUFFER_SIZE))
                     return;
-                for (size_t j=0; j<meta::mb_compressor_metadata::BANDS_MAX; ++j)
-                    c->sXOver.set_handler(j, process_band, this, c);                // Bind channel as a handler
                 c->sXOver.set_mode(0, dspu::CROSS_MODE_BT);
 
                 c->nPlanSize    = 0;
@@ -1494,12 +1492,19 @@ namespace lsp
             // Update channels
             for (size_t i=0; i<channels; ++i)
             {
-                channel_t *c = &vChannels[i];
+                channel_t * const c     = &vChannels[i];
                 c->sBypass.init(sr);
                 c->sDelay.init(max_delay);
                 c->sDryDelay.init(max_delay);
                 c->sXOverDelay.init(max_delay);
                 c->sDryEq.set_sample_rate(sr);
+
+                // Bid buffers for IIR crossover
+                for (size_t j=0; j<meta::mb_compressor_metadata::BANDS_MAX; ++j)
+                {
+                    comp_band_t * const b   = &c->vBands[j];
+                    c->sXOver.bind_buffer(j, b->vBuffer);                   // Bind buffer to store channel data
+                }
 
                 // Need to re-initialize FFT crossover?
                 if (fft_rank != c->sLPXOver.rank())
