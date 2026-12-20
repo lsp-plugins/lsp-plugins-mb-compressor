@@ -332,8 +332,6 @@ namespace lsp
 
                 if (!c->sXOver.init(meta::mb_compressor_metadata::BANDS_MAX, MBC_BUFFER_SIZE))
                     return;
-                for (size_t j=0; j<meta::mb_compressor_metadata::BANDS_MAX; ++j)
-                    c->sXOver.set_handler(j, process_band, this, c);                // Bind channel as a handler
                 c->sXOver.set_mode(0, dspu::CROSS_MODE_BT);
 
                 c->nPlanSize    = 0;
@@ -1494,12 +1492,19 @@ namespace lsp
             // Update channels
             for (size_t i=0; i<channels; ++i)
             {
-                channel_t *c = &vChannels[i];
+                channel_t * const c     = &vChannels[i];
                 c->sBypass.init(sr);
                 c->sDelay.init(max_delay);
                 c->sDryDelay.init(max_delay);
                 c->sXOverDelay.init(max_delay);
                 c->sDryEq.set_sample_rate(sr);
+
+                // Bid buffers for IIR crossover
+                for (size_t j=0; j<meta::mb_compressor_metadata::BANDS_MAX; ++j)
+                {
+                    comp_band_t * const b   = &c->vBands[j];
+                    c->sXOver.bind_buffer(j, b->vBuffer);                   // Bind buffer to store channel data
+                }
 
                 // Need to re-initialize FFT crossover?
                 if (fft_rank != c->sLPXOver.rank())
@@ -1545,6 +1550,7 @@ namespace lsp
                 }
             }
 
+            sCounter.fire();
             sAnalyzer.set_activity(true);
         }
 
@@ -1821,6 +1827,87 @@ namespace lsp
             }
         }
 
+        void mb_compressor::update_transfer(size_t samples)
+        {
+            // Update transfer function, limit the number of updates to the refresh rate
+            sCounter.submit(samples);
+            lsp_finally { sCounter.commit(); };
+            if (!sCounter.fired())
+                return;
+
+            // Check that UI is active or inline display extension is provided
+            if (!ui_active() && !pWrapper->has_inline_display())
+                return;
+
+            // Request for redraw
+            lsp_finally { pWrapper->query_display_draw(); };
+
+            // Update transfer curves
+            const size_t channels   = (nMode == MBCM_MONO) ? 1 : 2;
+
+            float *vbufs[meta::mb_compressor_metadata::BANDS_MAX];
+            float vgains[meta::mb_compressor_metadata::BANDS_MAX];
+
+            for (size_t i=0; i<channels; ++i)
+            {
+                channel_t * const c     = &vChannels[i];
+
+                if (enXOver == XOVER_MODERN)
+                {
+                    comp_band_t *b      = c->vPlan[0];
+                    sFilters.freq_chart(b->nFilterID, c->vTr, vFreqs, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+
+                    // Calculate transfer function
+                    for (size_t j=1; j<c->nPlanSize; ++j)
+                    {
+                        b                   = c->vPlan[j];
+                        sFilters.freq_chart(b->nFilterID, vTr, vFreqs, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                        dsp::pcomplex_mul2(c->vTr, vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                    }
+                    dsp::pcomplex_mod(c->vTrMem, c->vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                }
+                else if (enXOver == XOVER_CLASSIC)
+                {
+                    // Calculate transfer function
+                    for (size_t j=0; j<c->nPlanSize; ++j)
+                    {
+                        comp_band_t * const b   = c->vPlan[j];
+                        const size_t band       = b - c->vBands;
+
+                        if (b->nSync & S_BAND_CURVE)
+                        {
+                            c->sXOver.freq_chart(band, b->vTr, vFreqs, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                            b->nSync           &= ~size_t(S_BAND_CURVE);
+                        }
+
+                        vbufs[j]    = b->vTr;
+                        vgains[j]   = b->fGainLevel;
+                    }
+                    dsp::mix_copyn(c->vTr, vbufs, vgains, c->nPlanSize, meta::mb_compressor_metadata::FFT_MESH_POINTS * 2);
+                    dsp::pcomplex_mod(c->vTrMem, c->vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                }
+                else // enXOver == XOVER_LINEAR_PHASE
+                {
+                    // Calculate transfer function
+                    for (size_t j=0; j<c->nPlanSize; ++j)
+                    {
+                        comp_band_t * const b   = c->vPlan[j];
+                        const size_t band       = b - c->vBands;
+                        if (b->nSync & S_BAND_CURVE)
+                        {
+                            c->sLPXOver.freq_chart(band, b->vTr, vFreqs, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                            b->nSync           &= ~size_t(S_BAND_CURVE);
+                        }
+
+                        vbufs[j]    = b->vTr;
+                        vgains[j]   = b->fGainLevel;
+                    }
+                    dsp::mix_copyn(c->vTr, vbufs, vgains, c->nPlanSize, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                    dsp::copy(c->vTrMem, c->vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
+                }
+            }
+        }
+
         void mb_compressor::process(size_t samples)
         {
             const size_t channels   = (nMode == MBCM_MONO) ? 1 : 2;
@@ -2037,70 +2124,13 @@ namespace lsp
                 offset     += to_process;
             }
 
-            sCounter.submit(samples);
+            // Update transfer function
+            update_transfer(samples);
 
             // Output FFT curves for each channel
             for (size_t i=0; i<channels; ++i)
             {
                 channel_t * const c     = &vChannels[i];
-
-                // Update transfer function, limit the number of updates to the refresh rate
-                if (sCounter.fired())
-                {
-                    if (enXOver == XOVER_MODERN)
-                    {
-                        comp_band_t * b     = c->vPlan[0];
-                        sFilters.freq_chart(b->nFilterID, c->vTr, vFreqs, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-
-                        // Calculate transfer function
-                        for (size_t j=1; j<c->nPlanSize; ++j)
-                        {
-                            b                   = c->vPlan[j];
-                            sFilters.freq_chart(b->nFilterID, vTr, vFreqs, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                            dsp::pcomplex_mul2(c->vTr, vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                        }
-                        dsp::pcomplex_mod(c->vTrMem, c->vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                    }
-                    else if (enXOver == XOVER_CLASSIC)
-                    {
-                        // Calculate transfer function
-                        for (size_t j=0; j<c->nPlanSize; ++j)
-                        {
-                            comp_band_t * const b   = c->vPlan[j];
-                            const size_t band       = b - c->vBands;
-
-                            if (b->nSync & S_BAND_CURVE)
-                            {
-                                c->sXOver.freq_chart(band, b->vTr, vFreqs, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                                b->nSync           &= ~size_t(S_BAND_CURVE);
-                            }
-                            if (j == 0)
-                                dsp::mul_k3(c->vTr, b->vTr, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS*2);
-                            else
-                                dsp::fmadd_k3(c->vTr, b->vTr, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS*2);
-                        }
-                        dsp::pcomplex_mod(c->vTrMem, c->vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                    }
-                    else // enXOver == XOVER_LINEAR_PHASE
-                    {
-                        // Calculate transfer function
-                        for (size_t j=0; j<c->nPlanSize; ++j)
-                        {
-                            comp_band_t * const b   = c->vPlan[j];
-                            const size_t band       = b - c->vBands;
-                            if (b->nSync & S_BAND_CURVE)
-                            {
-                                c->sLPXOver.freq_chart(band, b->vTr, vFreqs, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                                b->nSync           &= ~size_t(S_BAND_CURVE);
-                            }
-                            if (j == 0)
-                                dsp::mul_k3(c->vTr, b->vTr, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                            else
-                                dsp::fmadd_k3(c->vTr, b->vTr, b->fGainLevel, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                        }
-                        dsp::copy(c->vTrMem, c->vTr, meta::mb_compressor_metadata::FFT_MESH_POINTS);
-                    }
-                }
 
                 // Output FFT curve, compression curve and FFT spectrogram for each band
                 for (size_t j=0; j<meta::mb_compressor_metadata::BANDS_MAX; ++j)
@@ -2217,12 +2247,6 @@ namespace lsp
                     mesh->data(2, meta::mb_compressor_metadata::FFT_MESH_POINTS);
                 }
             } // for channel
-
-            // Request for redraw
-            if ((pWrapper != NULL) && (sCounter.fired()))
-                pWrapper->query_display_draw();
-
-            sCounter.commit();
         }
 
         bool mb_compressor::inline_display(plug::ICanvas *cv, size_t width, size_t height)

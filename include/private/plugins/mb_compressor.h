@@ -306,6 +306,7 @@ namespace lsp
                 void                process_input_mono(float *out, const float *in, size_t count);
                 void                process_input_stereo(float *l_out, float *r_out, const float *l_in, const float *r_in, size_t count);
                 const float        *select_buffer(const comp_band_t *band, const channel_t *channel);
+                void                update_transfer(size_t samples);
 
             public:
                 explicit mb_compressor(const meta::plugin_t *metadata, bool sc, size_t mode);
